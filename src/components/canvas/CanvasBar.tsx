@@ -5,7 +5,6 @@ import {
   Redo2,
   Undo2,
   AlertTriangle,
-  ArrowUpFromLine,
   ScanEye,
   Highlighter,
   Shrink,
@@ -33,7 +32,6 @@ import { currentScope, type Tab, useApp } from "@/state/store";
 export function CanvasBar({ tab, view }: { tab: Tab; view?: GraphView }) {
   const toggle = useApp((s) => s.toggleRelationType);
   const setContainment = useApp((s) => s.setShowContainment);
-  const setLifted = useApp((s) => s.setShowLifted);
   const setLens = useApp((s) => s.setLens);
   const hist = useHistoryState();
   const setExternal = useApp((s) => s.setShowExternal);
@@ -278,14 +276,6 @@ export function CanvasBar({ tab, view }: { tab: Tab; view?: GraphView }) {
               {problemCount}
             </span>
           )}
-        </Toggle>
-        <Toggle
-          on={tab.showLifted}
-          onClick={() => setLifted(!tab.showLifted)}
-          title="Include links that exist only between what nodes contain, drawn as dotted lifted relations"
-          icon={<ArrowUpFromLine size={12} />}
-        >
-          Lifted
         </Toggle>
         <Toggle
           on={tab.showContainment}

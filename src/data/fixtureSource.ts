@@ -177,17 +177,6 @@ export class FixtureDataSource implements DataSource {
       .filter(Boolean);
   }
 
-  /** Ids connected to a node by a relation, in either direction. */
-  private relationNeighbours(id: Id, hidden: Set<string>): Id[] {
-    const out = new Set<Id>();
-    for (const r of this.relsBySource.get(id) ?? [])
-      if (!hidden.has(r.type)) out.add(r.targetId);
-    for (const r of this.relsByTarget.get(id) ?? [])
-      if (!hidden.has(r.type)) out.add(r.sourceId);
-    out.delete(id);
-    return [...out];
-  }
-
   private subtreeCache = new Map<Id, Set<Id>>();
   /** A node and everything contained in it, at any depth. */
   private subtree(id: Id): Set<Id> {
@@ -201,38 +190,23 @@ export class FixtureDataSource implements DataSource {
   }
 
   /**
-   * Nodes related to `id` only through what it contains. The counterpart is the ancestor of
-   * the far node at the same depth as `id` (or the far node itself if it is shallower), so a
-   * system is matched with systems and a service with services.
+   * The far end of every relation that leaves a node, including the ones that leave what it
+   * contains: a relation of a table is a relation of its database. Relations between the node
+   * and its own contents, or inside it, are not included.
    */
-  private liftedCounterparts(id: Id, hidden: Set<string>): Id[] {
+  private peersOf(id: Id, hidden: Set<string>): Id[] {
     const sub = this.subtree(id);
-    const own = this.chainOf(id);
-    const depth = own.length - 1;
     const out = new Set<Id>();
-    for (const d of sub) {
-      if (d === id) continue;
+    for (const d of sub)
       for (const r of [
         ...(this.relsBySource.get(d) ?? []),
         ...(this.relsByTarget.get(d) ?? []),
       ]) {
         if (hidden.has(r.type)) continue;
         const other = r.sourceId === d ? r.targetId : r.sourceId;
-        if (sub.has(other)) continue;
-        const oc = this.chainOf(other);
-        const cp = oc[Math.min(depth, oc.length - 1)];
-        if (!cp || own.includes(cp) || sub.has(cp)) continue;
-        out.add(cp);
+        if (!sub.has(other)) out.add(other);
       }
-    }
     return [...out];
-  }
-
-  /** Direct neighbours, plus (optionally) those reached through contents. */
-  private neighboursOf(id: Id, hidden: Set<string>, lifted: boolean): Id[] {
-    const direct = this.relationNeighbours(id, hidden);
-    if (!lifted) return direct;
-    return [...new Set([...direct, ...this.liftedCounterparts(id, hidden)])];
   }
 
   /** Containment chain from the top-most ancestor down to the node itself. */
@@ -251,10 +225,26 @@ export class FixtureDataSource implements DataSource {
     const MAX_GHOSTS = 14;
     const hidden = new Set<string>(q.hiddenRelationTypes ?? []);
     const showContainment = q.showContainment ?? true;
-    const showLifted = q.showLifted ?? true;
     const rootId = q.rootId;
     const rootChain = rootId ? this.chainOf(rootId) : [];
     const expandedAll = new Set<Id>(q.expandedIds ?? []);
+    const openSet = new Set<Id>(q.openIds ?? []);
+    // THE rule, for every kind of view. What stands for a node here is the highest ancestor of
+    // it that does not also contain the root of the view:
+    //  - a sibling of the root, or anything in the same container, stands for itself;
+    //  - anything in another branch is stood for by the node where its branch splits off
+    //    (a whole data centre, a whole system), and its relations bubble up onto that node;
+    //  - what is inside the root: a member in an inside view, the root itself in a focus view;
+    //  - the root itself and its containers stand for themselves (the frames name them).
+    // Opening a node shows its contents one level down, and the relations drop to them.
+    const rep = (id: Id): Id => {
+      const c = this.chainOf(id);
+      let i = 0;
+      while (i < c.length && i < rootChain.length && c[i] === rootChain[i]) i++;
+      if (i === c.length) return id;
+      if (i === rootChain.length) return q.mode === "around" && rootId ? rootId : c[i];
+      return c[i];
+    };
 
     /* 1. Decide which nodes are "members" of this view. */
     let members: Id[] = [];
@@ -270,28 +260,56 @@ export class FixtureDataSource implements DataSource {
         const cur = queue.shift()!;
         const d = dist.get(cur)!;
         if (d >= Math.max(1, q.radius)) continue;
-        for (const nb of this.neighboursOf(cur, hidden, showLifted)) {
-          if (!dist.has(nb)) {
-            dist.set(nb, d + 1);
-            queue.push(nb);
+        for (const p of this.peersOf(cur, hidden)) {
+          const t = rep(p);
+          // The containers of the focused node are where we already are (the frames name them).
+          if (rootChain.includes(t)) continue;
+          if (!dist.has(t)) {
+            dist.set(t, d + 1);
+            queue.push(t);
           }
         }
       }
       // Stacked expansions: each expanded node pulls in its own neighbours. Repeating until
       // nothing new appears means a node reached by one expansion can itself be expanded,
       // whatever order the expansions were made in.
+      //
+      // A node inside a box opened in place is as visible as any other, so it can be expanded
+      // too. Its neighbours join the view at the top, one hop beyond the box it sits in.
       const expandedList = q.expandedIds ?? [];
+      /** What is visible only because a box is open: each such node and the box it is in. */
+      const nestedNow = (): Map<Id, Id> => {
+        const m = new Map<Id, Id>();
+        const walk = (id: Id, depth: number) => {
+          if (depth > 3) return;
+          for (const c of this.contentsOf(id)) {
+            if (dist.has(c.id) || m.has(c.id)) continue;
+            m.set(c.id, id);
+            if (openSet.has(c.id)) walk(c.id, depth + 1);
+          }
+        };
+        for (const id of dist.keys()) if (openSet.has(id)) walk(id, 1);
+        return m;
+      };
       let grew = true;
       while (grew) {
         grew = false;
+        const nested = nestedNow();
         for (const ex of expandedList) {
-          if (!dist.has(ex)) continue;
-          for (const nb of this.neighboursOf(ex, hidden, showLifted))
-            if (!dist.has(nb)) {
-              dist.set(nb, (dist.get(ex) ?? 0) + 1);
-              reached.add(nb);
+          // How far out the expanded node is: its own distance, or that of the box around it.
+          let at: Id | undefined = ex;
+          while (at !== undefined && !dist.has(at)) at = nested.get(at);
+          if (at === undefined) continue;
+          const hops = dist.get(at) ?? 0;
+          for (const p of this.peersOf(ex, hidden)) {
+            const t = rep(p);
+            if (rootChain.includes(t)) continue;
+            if (!dist.has(t) && !nested.has(t)) {
+              dist.set(t, hops + 1);
+              reached.add(t);
               grew = true;
             }
+          }
         }
       }
       members = [...dist.keys()];
@@ -302,7 +320,6 @@ export class FixtureDataSource implements DataSource {
       }
     }
     // Nodes opened in place bring their contents into the same view, nested inside them.
-    const openSet = new Set<Id>(q.openIds ?? []);
     const containerOf = new Map<Id, Id>();
     const have = new Set<Id>(members);
     const addContents = (id: Id, depth: number) => {
@@ -362,7 +379,8 @@ export class FixtureDataSource implements DataSource {
         grew = false;
         for (const g of [...ghostSet]) {
           if (!expandedAll.has(g)) continue;
-          for (const nb of this.neighboursOf(g, hidden, true)) {
+          for (const p of this.peersOf(g, hidden)) {
+            const nb = rep(p);
             if (ghostSet.size >= maxGhosts) break;
             if (rootChain.includes(nb)) continue;
             if (this.liftTo(nb, memberSet) !== undefined) continue;
@@ -406,7 +424,8 @@ export class FixtureDataSource implements DataSource {
     }
 
     /* 4. Lift relations between deeper nodes up to the visible level (inside mode). */
-    if (q.mode === "inside" || showLifted) {
+    {
+      // Always: a relation between things inside two visible nodes is drawn between those nodes.
       const lifted = new Map<string, { s: Id; t: Id; via: Relation[] }>();
       for (const r of RELATIONS) {
         if (hidden.has(r.type) || seen.has(r.id)) continue;
@@ -474,13 +493,14 @@ export class FixtureDataSource implements DataSource {
       let externalCount = 0;
       // Outside nodes count their connections through what they contain too,
       // so they can be expanded just like any other node.
-      for (const nb of this.neighboursOf(
-        id,
-        hidden,
-        isGhost || (showLifted && q.mode === "around"),
-      )) {
-        if (isGhost && rootChain.includes(nb)) continue;
-        if (!covered(nb)) externalCount++;
+      // What expanding would add, counted once per node that would stand for it.
+      const counted = new Set<Id>();
+      for (const p of this.peersOf(id, hidden)) {
+        const t = rep(p);
+        if (rootChain.includes(t) || t === id || counted.has(t) || covered(t))
+          continue;
+        counted.add(t);
+        externalCount++;
       }
       return {
         ...n,
