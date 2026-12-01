@@ -239,6 +239,8 @@ export interface NodeView extends GraphNode {
   containerId: Id | null;
   /** True when this node is opened in place and shows its contents inside itself. */
   open: boolean;
+  /** Whether opening it in place (or closing it, if open) changes this view. Offer the action only when true. */
+  openable: boolean;
 }
 
 export interface RelationView extends Relation {

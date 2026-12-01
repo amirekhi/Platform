@@ -246,15 +246,95 @@ export class FixtureDataSource implements DataSource {
       return c[i];
     };
 
-    /* 1. Decide which nodes are "members" of this view. */
-    let members: Id[] = [];
+    /* 1. Decide what is visible: one fixpoint, the same for every kind of view.
+     *
+     * Visibility and expansion depend on each other. Opening a node shows its contents, expanding
+     * a node shows what it connects to, and what that brings in can itself be opened, and its
+     * contents expanded, and so on. So nothing is decided in phases. The two steps below repeat
+     * until nothing new appears, and a node that becomes visible by ANY route (the view's own
+     * level, an outside node, a node reached by expanding, the contents of an opened box) is
+     * treated exactly like every other: it can be opened and it can be expanded.
+     */
+
+    // Outside nodes need a root to be outside of. A team's contents are scattered over the whole
+    // hierarchy, so it has none either.
+    const outsideAllowed =
+      q.mode === "around" ||
+      (rootId !== null && this.nodes.get(rootId)?.kind !== "team");
+    /** Nodes drawn at the view's own level, in the order they were found. */
+    const top: Id[] = [];
+    const topSet = new Set<Id>();
+    /** Relation hops from the root (focus views). */
+    const dist = new Map<Id, number>();
+    /** Top nodes that are not part of the starting view: outside nodes, or nodes reached by expanding. */
+    const extra = new Set<Id>();
+    const addTop = (id: Id, hops: number, isExtra: boolean) => {
+      if (topSet.has(id)) return;
+      topSet.add(id);
+      top.push(id);
+      dist.set(id, hops);
+      if (isExtra) extra.add(id);
+    };
+    /** Contents of opened nodes: each such node and the box it sits in. */
+    const containerOf = new Map<Id, Id>();
+    const isVisible = (id: Id) => topSet.has(id) || containerOf.has(id);
+    /** Is `c` the node `id` sits in, or one of the boxes around that? (A box never goes inside itself.) */
+    const nestedUnder = (id: Id, c: Id) => {
+      for (let at: Id | undefined = id; at !== undefined; at = containerOf.get(at))
+        if (at === c) return true;
+      return false;
+    };
+    /**
+     * Opening a node claims its contents. They are drawn inside it even if they were already
+     * shown at the view's own level (a team owns systems that may be on screen already), so
+     * opening always changes the view. Only a node already inside another opened box stays there.
+     */
+    const openContents = () => {
+      containerOf.clear();
+      // No depth limit: a node is placed at most once and only an opened node is entered, so
+      // this always ends, and every box was opened by an explicit click.
+      const walk = (id: Id) => {
+        for (const c of this.contentsOf(id)) {
+          if (containerOf.has(c.id) || rootChain.includes(c.id) || nestedUnder(id, c.id))
+            continue;
+          containerOf.set(c.id, id);
+          if (openSet.has(c.id)) walk(c.id);
+        }
+      };
+      for (const id of top) if (openSet.has(id)) walk(id);
+    };
+    /** The top-level node a visible node belongs to (itself, or the box it is inside). */
+    const topOf = (id: Id): Id => {
+      let at = id;
+      while (!topSet.has(at)) {
+        const c = containerOf.get(at);
+        if (c === undefined) break;
+        at = c;
+      }
+      return at;
+    };
+    /**
+     * What expanding a node would bring in: the nodes that would stand for what it connects to
+     * and that are not shown yet. Expanding uses this, and so does the expand count on the node,
+     * so a node offers an expansion exactly when clicking it can change the view.
+     */
+    const wouldAdd = (id: Id): Id[] => {
+      if (!outsideAllowed) return [];
+      const out = new Set<Id>();
+      for (const p of this.peersOf(id, hidden)) {
+        const t = rep(p);
+        if (rootChain.includes(t) || isVisible(t)) continue;
+        out.add(t);
+      }
+      return [...out];
+    };
+
+    // The starting view.
     let truncated = 0;
-    /** Nodes in an "around" view only because an expanded node pulled them in. */
-    const reached = new Set<Id>();
     if (q.mode === "inside") {
-      members = this.contentsOf(rootId).map((n) => n.id);
+      for (const c of this.contentsOf(rootId)) addTop(c.id, 0, false);
     } else if (rootId && this.nodes.has(rootId)) {
-      const dist = new Map<Id, number>([[rootId, 0]]);
+      addTop(rootId, 0, false);
       const queue: Id[] = [rootId];
       while (queue.length) {
         const cur = queue.shift()!;
@@ -264,138 +344,69 @@ export class FixtureDataSource implements DataSource {
           const t = rep(p);
           // The containers of the focused node are where we already are (the frames name them).
           if (rootChain.includes(t)) continue;
-          if (!dist.has(t)) {
-            dist.set(t, d + 1);
+          if (!topSet.has(t)) {
+            addTop(t, d + 1, false);
             queue.push(t);
           }
         }
       }
-      // Stacked expansions: each expanded node pulls in its own neighbours. Repeating until
-      // nothing new appears means a node reached by one expansion can itself be expanded,
-      // whatever order the expansions were made in.
-      //
-      // A node inside a box opened in place is as visible as any other, so it can be expanded
-      // too. Its neighbours join the view at the top, one hop beyond the box it sits in.
-      const expandedList = q.expandedIds ?? [];
-      /** What is visible only because a box is open: each such node and the box it is in. */
-      const nestedNow = (): Map<Id, Id> => {
-        const m = new Map<Id, Id>();
-        const walk = (id: Id, depth: number) => {
-          if (depth > 3) return;
-          for (const c of this.contentsOf(id)) {
-            if (dist.has(c.id) || m.has(c.id)) continue;
-            m.set(c.id, id);
-            if (openSet.has(c.id)) walk(c.id, depth + 1);
+    }
+
+    // Open and expand, again and again, until nothing new appears.
+    const expandedList = q.expandedIds ?? [];
+    const maxExtra =
+      q.mode === "inside" ? MAX_GHOSTS + 8 * expandedList.length : Infinity;
+    const skipped = new Set<Id>();
+    for (let grew = true; grew; ) {
+      grew = false;
+      openContents();
+      const pending = new Set<Id>(expandedList.filter(isVisible));
+      // "Outside links": everything of the view's own contents counts as expanded.
+      if (q.showExternal && q.mode === "inside")
+        for (const id of [...top, ...containerOf.keys()])
+          if (!extra.has(topOf(id))) pending.add(id);
+      for (const ex of pending) {
+        const hops = dist.get(topOf(ex)) ?? 0;
+        for (const t of wouldAdd(ex)) {
+          if (isVisible(t)) continue; // brought in earlier in this pass
+          if (extra.size >= maxExtra) {
+            skipped.add(t);
+            continue;
           }
-        };
-        for (const id of dist.keys()) if (openSet.has(id)) walk(id, 1);
-        return m;
-      };
-      let grew = true;
-      while (grew) {
-        grew = false;
-        const nested = nestedNow();
-        for (const ex of expandedList) {
-          // How far out the expanded node is: its own distance, or that of the box around it.
-          let at: Id | undefined = ex;
-          while (at !== undefined && !dist.has(at)) at = nested.get(at);
-          if (at === undefined) continue;
-          const hops = dist.get(at) ?? 0;
-          for (const p of this.peersOf(ex, hidden)) {
-            const t = rep(p);
-            if (rootChain.includes(t)) continue;
-            if (!dist.has(t) && !nested.has(t)) {
-              dist.set(t, hops + 1);
-              reached.add(t);
-              grew = true;
-            }
-          }
+          addTop(t, hops + 1, true);
+          grew = true;
         }
       }
-      members = [...dist.keys()];
-      const cap = MAX_AROUND + 12 * (q.expandedIds?.length ?? 0);
-      if (members.length > cap) {
-        truncated = members.length - cap;
-        members = members.slice(0, cap);
+    }
+    openContents();
+
+    // A focus view has a size cap; the nodes found first are the ones kept.
+    if (q.mode === "around") {
+      const cap = MAX_AROUND + 12 * expandedList.length;
+      if (top.length > cap) {
+        truncated += top.length - cap;
+        for (const id of top.splice(cap)) {
+          topSet.delete(id);
+          extra.delete(id);
+          dist.delete(id);
+        }
+        openContents();
       }
     }
-    // Nodes opened in place bring their contents into the same view, nested inside them.
-    const containerOf = new Map<Id, Id>();
-    const have = new Set<Id>(members);
-    const addContents = (id: Id, depth: number) => {
-      if (depth > 3) return;
-      for (const c of this.contentsOf(id)) {
-        if (have.has(c.id)) continue;
-        have.add(c.id);
-        members.push(c.id);
-        containerOf.set(c.id, id);
-        if (openSet.has(c.id)) addContents(c.id, depth + 1);
-      }
-    };
-    for (const id of [...members]) if (openSet.has(id)) addContents(id, 1);
-    const memberSet = new Set(members);
+    truncated += skipped.size;
 
-    /* 2. Ghosts: outside nodes the contents connect to (inside mode only). */
+    // What the rest of the builder works with.
+    const members: Id[] = [];
     const ghostSet = new Set<Id>();
-    const expanded = new Set<Id>(
-      (q.expandedIds ?? []).filter((id) => memberSet.has(id)),
-    );
-    if (
-      q.mode === "inside" &&
-      (q.showExternal || expanded.size > 0) &&
-      rootId &&
-      this.nodes.get(rootId)?.kind !== "team"
-    ) {
-      const maxGhosts = MAX_GHOSTS + 8 * (q.expandedIds?.length ?? 0);
-      for (const r of RELATIONS) {
-        if (hidden.has(r.type)) continue;
-        const ls = this.liftTo(r.sourceId, memberSet);
-        const lt = this.liftTo(r.targetId, memberSet);
-        const sIn = ls !== undefined;
-        const tIn = lt !== undefined;
-        if (sIn === tIn) continue;
-        // Without "Outside links", only expanded nodes reveal their outside neighbours.
-        if (!q.showExternal && !expanded.has((sIn ? ls : lt) as Id)) continue;
-        const outside = sIn ? r.targetId : r.sourceId;
-        const oc = this.chainOf(outside);
-        let i = 0;
-        while (i < rootChain.length && i < oc.length && rootChain[i] === oc[i])
-          i++;
-        if (i >= oc.length) continue; // outside endpoint is an ancestor of the root
-        if (i >= rootChain.length) continue; // endpoint lives inside the root
-        const ghost = oc[i];
-        if (
-          ghost !== rootId &&
-          !memberSet.has(ghost) &&
-          ghostSet.size < maxGhosts
-        )
-          ghostSet.add(ghost);
-      }
-
-      // An expanded outside node pulls in its own neighbours, so the graph can be
-      // followed outward from anywhere.
-      let grew = true;
-      while (grew) {
-        grew = false;
-        for (const g of [...ghostSet]) {
-          if (!expandedAll.has(g)) continue;
-          for (const p of this.peersOf(g, hidden)) {
-            const nb = rep(p);
-            if (ghostSet.size >= maxGhosts) break;
-            if (rootChain.includes(nb)) continue;
-            if (this.liftTo(nb, memberSet) !== undefined) continue;
-            if (this.liftTo(nb, ghostSet) !== undefined) continue;
-            ghostSet.add(nb);
-            grew = true;
-          }
-        }
-      }
-    }
-
-    // Outside nodes can be opened in place too; their contents become members.
-    for (const g of ghostSet) have.add(g);
-    for (const g of [...ghostSet]) if (openSet.has(g)) addContents(g, 1);
-    for (const id of members) memberSet.add(id);
+    const place = (id: Id) => {
+      if (q.mode === "inside" && extra.has(id)) ghostSet.add(id);
+      else members.push(id);
+    };
+    for (const id of top) if (!containerOf.has(id)) place(id);
+    for (const id of containerOf.keys()) place(id);
+    const memberSet = new Set<Id>(members);
+    /** Nodes in a focus view that are there only because something was expanded. */
+    const reached = q.mode === "around" ? extra : new Set<Id>();
 
     const visible = new Set<Id>([...memberSet, ...ghostSet]);
 
@@ -482,26 +493,25 @@ export class FixtureDataSource implements DataSource {
     }
 
     /* 6. Node view models. */
-    const covered = (nbId: Id) =>
-      q.mode === "inside"
-        ? this.liftTo(nbId, visible) !== undefined
-        : visible.has(nbId);
     const ordered = [...members, ...ghostSet];
+    /**
+     * Whether opening this node in place changes the view: it is already open (so it can be
+     * closed), or some of its contents are free to move inside it. Same rules as openContents,
+     * so the chip is shown exactly when it works.
+     */
+    const openable = (id: Id) =>
+      (openSet.has(id) && this.contentsOf(id).length > 0) ||
+      this.contentsOf(id).some(
+        (c) =>
+          !containerOf.has(c.id) &&
+          !rootChain.includes(c.id) &&
+          !nestedUnder(id, c.id),
+      );
     const nodes: NodeView[] = ordered.map((id) => {
       const n = this.nodes.get(id)!;
       const isGhost = ghostSet.has(id);
-      let externalCount = 0;
-      // Outside nodes count their connections through what they contain too,
-      // so they can be expanded just like any other node.
-      // What expanding would add, counted once per node that would stand for it.
-      const counted = new Set<Id>();
-      for (const p of this.peersOf(id, hidden)) {
-        const t = rep(p);
-        if (rootChain.includes(t) || t === id || counted.has(t) || covered(t))
-          continue;
-        counted.add(t);
-        externalCount++;
-      }
+      // The same function expanding uses, so a chip shows exactly when clicking it can change the view.
+      const externalCount = wouldAdd(id).length;
       return {
         ...n,
         role: isGhost
@@ -516,6 +526,7 @@ export class FixtureDataSource implements DataSource {
         reached: reached.has(id),
         details: this.detailsOf(n),
         containerId: containerOf.get(id) ?? null,
+        openable: openable(id),
         open:
           openSet.has(id) &&
           (memberSet.has(id) || ghostSet.has(id)) &&

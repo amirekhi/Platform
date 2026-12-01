@@ -50,7 +50,7 @@ export function useCanvasShortcuts(tab: Tab, view?: GraphView) {
       const canExpand = n.externalCount > 0 || expanded;
       if (k === "enter" && canGoInside) void st.drillInto(n.id);
       else if (k === "e" && canExpand) st.toggleExpanded(n.id);
-      else if (k === "o" && canGoInside) st.toggleOpen(n.id);
+      else if (k === "o" && n.openable) st.toggleOpen(n.id);
       else if (k === "h") st.toggleHighlight(n.id);
       else if (k === "d") st.toggleDetails(n.id);
       else if (k === "f") void st.focusNode(n.id);
@@ -125,7 +125,7 @@ export function HintBar({ tab, view }: { tab: Tab; view?: GraphView }) {
     if (n.childCount > 0) hints.push(["Enter", "open inside"]);
     if (n.externalCount > 0 || expanded)
       hints.push(["E", expanded ? "collapse" : "expand"]);
-    if (n.childCount > 0) hints.push(["O", open ? "close here" : "open here"]);
+    if (n.openable) hints.push(["O", open ? "close here" : "open here"]);
     hints.push(["H", lit ? "clear spotlight" : "spotlight"]);
     hints.push(["D", details ? "hide details" : "details"]);
     hints.push(["F", "focus"]);

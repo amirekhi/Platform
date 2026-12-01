@@ -179,7 +179,8 @@ function GraphNodeCardImpl({ data }: NodeProps<GraphFlowNode>) {
   // Overview draws no text, except for what you are working with or pointing at.
   const showLabel =
     level > 0 || selected || highlighted || isRoot || expanded || hover;
-  const canOpen = canGoInside;
+  // Offered only where it changes the view: some contents are free to move inside it.
+  const canOpen = v.openable;
   const glow = selected ? kind.color : isRoot ? "var(--accent)" : null;
   const ring = isNew ? (
     <span
